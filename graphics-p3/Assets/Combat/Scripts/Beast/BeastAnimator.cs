@@ -8,6 +8,8 @@
 //            interpolates raised -> follow (plus a jump arc for leaps), recovery blends back
 //   flinch   damped springs on the body and the head, kicked by each hit
 //   stagger / death   blended in on top as whole-body poses (falls onto its side when it dies)
+//   flight   (set by the brain) altitude lifts the whole body, flight blends in a pose with the legs
+//            tucked up and stops the gait; BeastWings spreads and flaps the wings by the same weight
 using UnityEngine;
 
 namespace Combat
@@ -16,6 +18,11 @@ namespace Combat
     public class BeastAnimator : MonoBehaviour
     {
         public float walkSpeedRef = 2.2f, runSpeedRef = 9f;
+
+        /// <summary>Metres the body flies above the ground (set by the brain).</summary>
+        [HideInInspector] public float altitude;
+        /// <summary>0..1 flying pose and wings (set by the brain).</summary>
+        [HideInInspector] public float flight;
 
         [Header("Flinch springs")]
         public float flinchStiffness = 90f;
@@ -32,6 +39,10 @@ namespace Combat
         {
             bodyRoll = 80f, bodyLift = -0.05f, neckPitch = -15f, neckYaw = 20f, jaw = 35f,
             pawL = 25f, pawR = 25f, tailLift = -20f, tailYaw = 25f,
+        };
+        static readonly BeastPose FlyPose = new()
+        {
+            bodyPitch = 6f, pawL = -40f, pawR = -40f, neckPitch = 12f, tailLift = -12f, jaw = 12f,
         };
         static readonly Vector3 HindHips = new(0f, -0.2f, -1.15f);
 
@@ -117,7 +128,8 @@ namespace Combat
 
             // ---- stagger and death on top
             float sw = brain ? brain.StaggerWeight : 0f;
-            var pose = BeastPose.Lerp(action, StaggerPose, sw);
+            var pose = BeastPose.Lerp(action, FlyPose, flight * (attacker && attacker.Busy ? 0.5f : 1f));
+            pose = BeastPose.Lerp(pose, StaggerPose, sw);
             deadBlend = Mathf.MoveTowards(deadBlend, health && health.IsDead ? 1f : 0f, dt / 0.9f);
             pose = BeastPose.Lerp(pose, DeadPose, Mathf.SmoothStep(0f, 1f, deadBlend));
 
@@ -143,8 +155,9 @@ namespace Combat
         void Compose(in BeastPose p, float t, float leapLift)
         {
             float sinP = Mathf.Sin(phase), cosP = Mathf.Cos(phase);
-            float legA = Mathf.Lerp(20f, 38f, runBlend) * move;
-            float knee = Mathf.Lerp(30f, 75f, runBlend) * move;
+            float mv = move * (1f - flight);   // no gait while flying
+            float legA = Mathf.Lerp(20f, 38f, runBlend) * mv;
+            float knee = Mathf.Lerp(30f, 75f, runBlend) * mv;
             Vector3 d = moveDir.sqrMagnitude > 0.01f ? moveDir.normalized : Fwd;
             Quaternion hindCounter = Quaternion.AngleAxis(p.bodyPitch, Vector3.right);   // hind legs stay planted when rearing
 
@@ -169,7 +182,7 @@ namespace Combat
             float lag = Mathf.Clamp(-yawRate * 0.05f, -14f, 14f);
             for (int i = 0; i < 4; i++)
             {
-                float wave = 6f * (1f + move) * Mathf.Sin(t * 1.7f - i * 0.8f);
+                float wave = 6f * (1f + mv + 2f * flight) * Mathf.Sin(t * (1.7f + 2f * flight) - i * 0.8f);
                 q[(int)BeastPart.Tail0 + i] = Quaternion.AngleAxis(-(p.tailYaw / 4f + wave + lag), Vector3.up)
                                             * Quaternion.AngleAxis(p.tailLift / 4f, Vector3.right);
             }
@@ -183,8 +196,9 @@ namespace Combat
             float rollW = Mathf.Clamp01(Mathf.Abs(p.bodyRoll) / 30f);
             Vector3 side = new(Mathf.Sign(p.bodyRoll) * 0.95f, -1.55f, 0f);
             Vector3 centre = HindHips * pitchW + side * rollW;
-            float bob = -0.06f * move * Mathf.Abs(Mathf.Sin(2f * phase));
-            rig.Apply(q, pivotRot, centre, new Vector3(0f, p.bodyLift + leapLift + bob, 0f));
+            float bob = -0.06f * mv * Mathf.Abs(Mathf.Sin(2f * phase));
+            float hover = altitude + flight * 0.22f * Mathf.Sin(t * 7f);   // rises and dips with the wing beats
+            rig.Apply(q, pivotRot, centre, new Vector3(0f, p.bodyLift + leapLift + bob + hover, 0f));
         }
 
         /// <summary>Pose the body directly (edit-mode tuning of attack reach).</summary>

@@ -43,7 +43,5 @@ namespace Combat
         [Header("Pose (beast)")]
         public BeastPose beastRaised;
         public BeastPose beastFollow;
-        [Tooltip("Height of the jump arc during the active phase (leaps)")]
-        public float leapHeight;
     }
 }

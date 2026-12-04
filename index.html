@@ -106,7 +106,7 @@
         // Desktop style: Render the game canvas in a window that can be maximized to fullscreen:
         canvas.style.width = "960px";
         canvas.style.height = "600px";
-        config.devicePixelRatio = 1;   // P3: render at 1x (web performance)
+        config.devicePixelRatio = Math.min(window.devicePixelRatio || 1, 1.5);   // P3: cap for web performance
       }
 
       document.querySelector("#unity-loading-bar").style.display = "block";

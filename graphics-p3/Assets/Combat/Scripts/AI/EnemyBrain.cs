@@ -14,7 +14,7 @@ using UnityEngine;
 namespace Combat.AI
 {
     [RequireComponent(typeof(CharacterController), typeof(Health), typeof(MeleeAttacker))]
-    public abstract class EnemyBrain : MonoBehaviour
+    public abstract class EnemyBrain : MonoBehaviour, IEnemySide
     {
         public enum State { Idle, Engage, Stagger, Dead }
 
@@ -46,6 +46,12 @@ namespace Combat.AI
 
         [Header("Respawn")]
         public float respawnDelay = 5f;
+        [Tooltip("Comes back after respawnDelay when killed (off for a boss-room boss: it stays down).")]
+        public bool respawns = true;
+
+        [Header("Boss room")]
+        [Tooltip("Stays idle, whatever the distance, until Wake() (the boss room starts the fight).")]
+        public bool dormant;
 
         public State CurrentState { get; private set; } = State.Idle;
         public float StateTime { get; private set; }
@@ -63,6 +69,8 @@ namespace Combat.AI
         public Vector3 DirToPlayer => Dist > 1e-4f ? ToPlayer / Dist : transform.forward;
         public bool PlayerAttacking => Player &&
             (Player.CurrentState == PlayerController.State.Attack || Player.CurrentState == PlayerController.State.JumpAttack);
+        /// <summary>The player's smoothed horizontal velocity (for leading shots).</summary>
+        public Vector3 PlayerVelocity { get; private set; }
         /// <summary>Angle between facing and the player (0 = straight ahead, 180 = right behind).</summary>
         public float AngleToPlayer => Vector3.Angle(transform.forward, ToPlayer);
 
@@ -73,8 +81,35 @@ namespace Combat.AI
         Vector3 spawnPos;
         Quaternion spawnRot;
         float verticalSpeed, lastPoiseHit = -99f;
-        Vector3 staggerDir;
-        bool movedThisFrame;
+        Vector3 staggerDir, lastPlayerPos;
+        bool movedThisFrame, ghost;
+
+        /// <summary>Flying / passing through things: the controller is off, Move slides the root
+        /// directly (no gravity, no collisions).</summary>
+        public bool Ghost
+        {
+            get => ghost;
+            set
+            {
+                ghost = value;
+                if (cc) cc.enabled = !value;
+                verticalSpeed = 0f;
+            }
+        }
+
+        public bool Grounded => cc && cc.enabled && cc.isGrounded;
+
+        /// <summary>Launch upwards at speed m/s (a jump); gravity brings it back down.</summary>
+        public void Jump(float speed) => verticalSpeed = speed;
+
+        /// <summary>Name of the pattern it just started, shown under its health bar for a moment.</summary>
+        public string Callout { get; private set; } = "";
+        public float CalloutTime { get; private set; } = -99f;
+        public void Announce(string text)
+        {
+            Callout = text;
+            CalloutTime = Time.time;
+        }
 
         /// <summary>The behaviour tree that runs while engaged.</summary>
         protected abstract Node<EnemyBrain> BuildTree();
@@ -104,6 +139,7 @@ namespace Combat.AI
             if (dt <= 0f) return;
             StateTime += dt;
             movedThisFrame = false;
+            if (transform.position.y < PlayerController.FallDeathY) Warp(spawnPos, spawnRot);   // fell off the world: back to its room
 
             if (Player)
             {
@@ -111,6 +147,10 @@ namespace Combat.AI
                 to.y = 0f;
                 ToPlayer = to;
                 Dist = to.magnitude;
+                Vector3 v = (Player.transform.position - lastPlayerPos) / dt;
+                v.y = 0f;
+                if (v.magnitude < 30f) PlayerVelocity = Vector3.Lerp(PlayerVelocity, v, 1f - Mathf.Exp(-8f * dt));
+                lastPlayerPos = Player.transform.position;
             }
 
             if (Time.time - lastPoiseHit > poiseRegenDelay)
@@ -120,7 +160,7 @@ namespace Combat.AI
             switch (CurrentState)
             {
                 case State.Idle:
-                    if (!playerGone && Dist < noticeRange) Enter(State.Engage);
+                    if (!dormant && !playerGone && Dist < noticeRange) Enter(State.Engage);
                     break;
 
                 case State.Engage:
@@ -137,7 +177,7 @@ namespace Combat.AI
                     break;
 
                 case State.Dead:
-                    if (StateTime >= respawnDelay) Respawn();
+                    if (respawns && StateTime >= respawnDelay) Respawn();
                     break;
             }
 
@@ -175,6 +215,7 @@ namespace Combat.AI
 
         void Respawn()
         {
+            ghost = false;
             cc.enabled = false;
             transform.SetPositionAndRotation(spawnPos, spawnRot);
             cc.enabled = true;
@@ -185,6 +226,41 @@ namespace Combat.AI
             Enter(State.Idle);
         }
 
+        /// <summary>Where it stood when the scene started (the middle of its room).</summary>
+        public Vector3 SpawnPosition => spawnPos;
+
+        /// <summary>Move somewhere else at once (a teleport), keeping the controller consistent.</summary>
+        public void Warp(Vector3 position, Quaternion rotation)
+        {
+            cc.enabled = false;
+            transform.SetPositionAndRotation(position, rotation);
+            cc.enabled = !ghost;
+            verticalSpeed = 0f;
+        }
+
+        /// <summary>Boss room: the fog gate closed behind the player, fight anywhere inside the walls.</summary>
+        public void Wake()
+        {
+            dormant = false;
+            noticeRange = Mathf.Max(noticeRange, 80f);
+            giveUpRange = Mathf.Max(giveUpRange, 80f);
+        }
+
+        /// <summary>Boss room: the player died, put the boss back at full HP on its spawn point, asleep.</summary>
+        public void ResetFight()
+        {
+            Respawn();
+            dormant = true;
+        }
+
+        /// <summary>Drop whatever the behaviour tree is running (it starts again from the top next frame).</summary>
+        protected void InterruptTree()
+        {
+            if (CurrentState != State.Engage) return;
+            tree.Abort(this);
+            Attacker.Cancel();
+        }
+
         /// <summary>Reset per-fight state (phase flags and the like).</summary>
         protected virtual void OnRespawned() { }
 
@@ -193,6 +269,7 @@ namespace Combat.AI
         public void Move(Vector3 horizontal, float dt)
         {
             movedThisFrame = true;
+            if (ghost) { transform.position += horizontal; return; }
             if (!cc.enabled) return;   // ragdolled
             if (cc.isGrounded && verticalSpeed < 0f) verticalSpeed = -2f;
             verticalSpeed -= gravity * dt;

@@ -40,8 +40,13 @@ namespace Combat
 
         public Health Health { get; private set; }
 
-        public Vector3 BoundCenter => transform.position + Vector3.up * boundHeight;
-        public float BoundRadius => boundRadius;
+        // scale with the body (a boss that grows when enraged)
+        public Vector3 BoundCenter => transform.position + Vector3.up * (boundHeight * transform.lossyScale.y);
+        public float BoundRadius => boundRadius * transform.lossyScale.x;
+
+        bool? enemySide;
+        /// <summary>On the bosses' side (IEnemySide): their own attacks pass through it.</summary>
+        public bool EnemySide => enemySide ??= GetComponent<IEnemySide>() != null;
 
         void Awake() => Health = GetComponent<Health>();
         void OnEnable() => All.Add(this);

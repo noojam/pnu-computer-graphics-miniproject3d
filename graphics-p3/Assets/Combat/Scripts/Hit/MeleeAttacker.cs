@@ -83,6 +83,9 @@ namespace Combat
         readonly HashSet<Health> hitThisSwing = new();
         readonly HashSet<Health> dodgedThisSwing = new();
 
+        bool? enemySide;
+        bool EnemySide => enemySide ??= GetComponent<IEnemySide>() != null;
+
         void Awake()
         {
             self = GetComponent<Health>();
@@ -225,6 +228,7 @@ namespace Combat
                 var body = Hurtboxes.All[k];
                 var hp = body.Health;
                 if (!hp || hp == self || hp.IsDead || hitThisSwing.Contains(hp)) continue;
+                if (EnemySide && body.EnemySide) continue;   // bosses and their copies don't hit each other
                 if ((body.BoundCenter - mid).magnitude > body.BoundRadius + spread + r) continue;   // broad phase
 
                 for (int i = 1; i <= steps; i++)
@@ -248,12 +252,30 @@ namespace Combat
             return v.sqrMagnitude > 1e-6f ? v.normalized : Vector3.forward;
         }
 
+        /// <summary>A hit that does not come from a swing (a delayed bomb, a ground wave): goes through
+        /// the same path as a swing's hit (i-frames, log, hit-stop, effects). True if it landed.</summary>
+        public bool ApplyHit(Health target, HitInfo hit, string with)
+        {
+            hit.attacker = this;
+            if (target.TryHit(hit))
+            {
+                HitLog.Add(hit.point, false, $"{UiText.NameOf(this)} → {UiText.NameOf(target)}   -{hit.damage:0}");
+                HitStop.OnHit(hit.impact);
+                Landed?.Invoke(target, hit);
+                AnyLanded?.Invoke(this, target, hit);
+                return true;
+            }
+            HitLog.Add(hit.point, true, $"{UiText.NameOf(target)} 회피!   ({UiText.NameOf(this)}의 공격)");
+            AnyDodged?.Invoke(this, target, hit);
+            return false;
+        }
+
         void Resolve(Health target, HitInfo hit, string with)
         {
             if (target.TryHit(hit))
             {
                 hitThisSwing.Add(target);
-                HitLog.Add(hit.point, false, $"{name} {with} hit {target.name} ({hit.partName}) -{hit.damage:0}");
+                HitLog.Add(hit.point, false, $"{UiText.NameOf(this)} → {UiText.NameOf(target)}   -{hit.damage:0}");
                 HitStop.OnHit(hit.impact);
                 Landed?.Invoke(target, hit);
                 AnyLanded?.Invoke(this, target, hit);
@@ -261,7 +283,7 @@ namespace Combat
             else if (dodgedThisSwing.Add(target))
             {
                 // not added to hitThisSwing: if the i-frames end while the hitbox is still inside, it lands
-                HitLog.Add(hit.point, true, $"{target.name} dodged {name} {with} (i-frames)");
+                HitLog.Add(hit.point, true, $"{UiText.NameOf(target)} 회피!   ({UiText.NameOf(this)}의 공격)");
                 AnyDodged?.Invoke(this, target, hit);
             }
         }

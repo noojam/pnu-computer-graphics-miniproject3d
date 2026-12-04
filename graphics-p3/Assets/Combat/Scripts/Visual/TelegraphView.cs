@@ -27,10 +27,101 @@ namespace Combat
         readonly List<int> tris = new();
         readonly List<int> lines = new();
 
+        // ---------------------------------------------------------------- marks from delayed hazards
+        // Added every frame by whoever owns them (GroundHazards, in Update), drawn and cleared here.
+        enum MarkKind { Countdown, Wave, Danger, Lane }
+        struct Mark { public Vector3 centre, end; public float radius, fill, width; public MarkKind kind; }
+        static readonly List<Mark> marks = new();
+        static readonly Color ClockArea = new(1f, 0.78f, 0.15f, 0.18f);
+        static readonly Color ClockFill = new(1f, 0.72f, 0.1f, 0.42f);
+        static readonly Color ClockEdge = new(1f, 0.85f, 0.3f, 1f);
+        static readonly Color WaveBand = new(1f, 0.85f, 0.35f, 0.55f);
+
+        /// <summary>A countdown circle: outline, twelve hour ticks, and a fill that sweeps clockwise
+        /// from 12 o'clock (world north) like a clock hand as fill goes 0 -> 1.</summary>
+        public static void Countdown(Vector3 centre, float radius, float fill) =>
+            marks.Add(new Mark { centre = centre, radius = radius, fill = Mathf.Clamp01(fill), kind = MarkKind.Countdown });
+
+        /// <summary>A travelling ground wave: a flat band from radius - width/2 to radius + width/2.</summary>
+        public static void Wave(Vector3 centre, float radius, float width) =>
+            marks.Add(new Mark { centre = centre, radius = radius, width = width, kind = MarkKind.Wave });
+
+        /// <summary>Where something is about to land (a falling box, a diving monster): the same orange
+        /// circle as an attack's warning, filling up as fill goes 0 -> 1.</summary>
+        public static void Danger(Vector3 centre, float radius, float fill) =>
+            marks.Add(new Mark { centre = centre, radius = radius, fill = Mathf.Clamp01(fill), kind = MarkKind.Danger });
+
+        /// <summary>A straight lane that is about to be crossed (a dash): a strip from a to b, filling
+        /// from a towards b as fill goes 0 -> 1.</summary>
+        public static void Lane(Vector3 a, Vector3 b, float width, float fill) =>
+            marks.Add(new Mark { centre = a, end = b, width = width, fill = Mathf.Clamp01(fill), kind = MarkKind.Lane });
+
+        void DrawMarks()
+        {
+            foreach (var m in marks)
+            {
+                Vector3 o = new(m.centre.x, groundHeight + 0.01f, m.centre.z);
+                if (m.kind == MarkKind.Wave) { Annulus(o, Mathf.Max(0f, m.radius - m.width * 0.5f), m.radius + m.width * 0.5f, WaveBand); continue; }
+                if (m.kind == MarkKind.Danger || m.kind == MarkKind.Lane)
+                {
+                    Color dEdge = Edge;
+                    dEdge.a *= 0.75f + 0.25f * Mathf.Sin(Time.time * 18f);
+                    if (m.kind == MarkKind.Danger)
+                    {
+                        Sector(o, Vector3.forward, m.radius, 360f, Area, dEdge, true);
+                        Sector(o, Vector3.forward, m.radius - 0.06f, 360f, Color.clear, dEdge, true);
+                        Sector(o, Vector3.forward, m.radius * m.fill, 360f, m.fill >= 1f ? Live : Fill, Color.clear, false);
+                    }
+                    else
+                    {
+                        Vector3 e = new(m.end.x, o.y, m.end.z);
+                        Vector3 d = e - o;
+                        float len = d.magnitude;
+                        if (len < 0.05f) continue;
+                        d /= len;
+                        Box(o, d, len, m.width, Area, dEdge, true);
+                        Box(o, d, len * m.fill, m.width, m.fill >= 1f ? Live : Fill, Color.clear, false);
+                    }
+                    continue;
+                }
+                bool late = m.fill > 0.75f;   // last quarter: flash
+                Color edge = ClockEdge;
+                if (late) edge.a *= 0.6f + 0.4f * Mathf.Sin(Time.time * 30f);
+                Sector(o, Vector3.forward, m.radius, 360f, ClockArea, edge, true);
+                float angle = 360f * m.fill;
+                if (angle > 1f)
+                    Sector(o, Quaternion.AngleAxis(angle * 0.5f, Vector3.up) * Vector3.forward, m.radius, angle, late ? Live : ClockFill, Color.clear, false);
+                Line(o, o + Quaternion.AngleAxis(angle, Vector3.up) * Vector3.forward * m.radius, edge);   // the hand
+                for (int h = 0; h < 12; h++)
+                {
+                    Vector3 d = Quaternion.AngleAxis(h * 30f, Vector3.up) * Vector3.forward;
+                    Line(o + d * (m.radius * (h == 0 ? 0.7f : 0.85f)), o + d * m.radius, edge);
+                }
+            }
+            marks.Clear();
+        }
+
+        void Annulus(Vector3 o, float r0, float r1, Color c)
+        {
+            if (r1 <= 0.01f) return;
+            int n = segments * 2, first = verts.Count;
+            for (int i = 0; i <= n; i++)
+            {
+                Vector3 d = Quaternion.AngleAxis(360f * i / n, Vector3.up) * Vector3.forward;
+                V(o + d * r0, c);
+                V(o + d * r1, c);
+                if (i == 0) continue;
+                int a = first + 2 * (i - 1), b = a + 1, a2 = a + 2, b2 = a + 3;
+                tris.Add(a); tris.Add(b); tris.Add(a2);
+                tris.Add(a2); tris.Add(b); tris.Add(b2);
+            }
+        }
+
         void LateUpdate()
         {
-            if (!show || !material) return;
+            if (!show || !material) { marks.Clear(); return; }
             verts.Clear(); cols.Clear(); tris.Clear(); lines.Clear();
+            DrawMarks();
 
             foreach (var atk in MeleeAttacker.All)
             {
@@ -44,7 +135,9 @@ namespace Combat
                 Pose pose = atk.TelegraphPose;
                 Vector3 origin = tg.anchor == TelegraphAnchor.Landing ? atk.TargetPoint : pose.position;
                 Quaternion rot = Quaternion.Euler(0f, pose.rotation.eulerAngles.y, 0f);
-                Vector3 o = origin + rot * tg.offset;
+                float scale = atk.transform.lossyScale.x;   // a grown boss hits further
+                Vector3 o = origin + rot * (tg.offset * scale);
+                float size = tg.size * scale, boxWidth = tg.width * scale;
                 o.y = groundHeight;
                 Vector3 fwd = rot * Vector3.forward;
 
@@ -57,19 +150,19 @@ namespace Combat
                 switch (tg.shape)
                 {
                     case TelegraphShape.Circle:
-                        Sector(o, fwd, tg.size, 360f, area, edge, true);
-                        Sector(o, fwd, tg.size - 0.06f, 360f, Color.clear, edge, true);   // second outline: thicker edge
-                        if (windup) Sector(o, fwd, tg.size * p, 360f, Fill, Color.clear, false);
+                        Sector(o, fwd, size, 360f, area, edge, true);
+                        Sector(o, fwd, size - 0.06f, 360f, Color.clear, edge, true);   // second outline: thicker edge
+                        if (windup) Sector(o, fwd, size * p, 360f, Fill, Color.clear, false);
                         break;
                     case TelegraphShape.Cone:
-                        Sector(o, fwd, tg.size, tg.width, area, edge, true);
-                        Sector(o, fwd, tg.size - 0.06f, tg.width, Color.clear, edge, true);
-                        if (windup) Sector(o, fwd, tg.size * p, tg.width, Fill, Color.clear, false);
+                        Sector(o, fwd, size, tg.width, area, edge, true);
+                        Sector(o, fwd, size - 0.06f, tg.width, Color.clear, edge, true);
+                        if (windup) Sector(o, fwd, size * p, tg.width, Fill, Color.clear, false);
                         break;
                     case TelegraphShape.Box:
-                        Box(o, fwd, tg.size, tg.width, area, edge, true);
-                        Box(o, fwd, tg.size - 0.06f, tg.width - 0.12f, Color.clear, edge, true);
-                        if (windup) Box(o, fwd, tg.size * p, tg.width, Fill, Color.clear, false);
+                        Box(o, fwd, size, boxWidth, area, edge, true);
+                        Box(o, fwd, size - 0.06f, boxWidth - 0.12f, Color.clear, edge, true);
+                        if (windup) Box(o, fwd, size * p, boxWidth, Fill, Color.clear, false);
                         break;
                 }
             }

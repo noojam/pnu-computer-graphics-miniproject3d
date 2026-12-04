@@ -49,6 +49,8 @@ namespace Combat
         public float cancelAfter = 0.12f;
         [Tooltip("Fraction of the windup spent raising the weapon; the rest is held (a delayed attack)")]
         [Range(0.05f, 1f)] public float raiseTime = 1f;
+        [Tooltip("Fraction of the windup an enemy keeps turning to the player; after that the attack is committed (side-step it)")]
+        [Range(0f, 1f)] public float trackUntil = 1f;
 
         [Header("Effect")]
         public float damage = 20f;
@@ -56,6 +58,8 @@ namespace Combat
         [Tooltip("Metres stepped forward, from lungeFrom x windup to the end of the active phase")]
         public float lunge = 0.4f;
         [Range(0f, 1f)] public float lungeFrom = 0.6f;
+        [Tooltip("Height (m) of the jump arc during the active phase: a leap (the body only, the root stays down)")]
+        public float leapHeight;
         [Tooltip("Poise damage / flinch strength / knockback")]
         public float impact = 1f;
 
@@ -73,6 +77,9 @@ namespace Combat
         public KeyPose follow;
 
         public float Duration => windup + active + recovery;
+
+        /// <summary>A copy that can be changed without touching this one.</summary>
+        public AttackData Clone() => (AttackData)MemberwiseClone();
     }
 
     public enum TelegraphShape { None, Circle, Cone, Box }

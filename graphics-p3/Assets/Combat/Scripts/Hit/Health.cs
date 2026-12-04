@@ -39,6 +39,15 @@ namespace Combat
             return true;
         }
 
+        /// <summary>Dies at once, whatever the i-frames (falling off the world).</summary>
+        public void Kill()
+        {
+            if (IsDead) return;
+            Hp = 0f;
+            LastHitTime = Time.time;
+            Died?.Invoke();
+        }
+
         public void Revive()
         {
             Hp = maxHp;

@@ -13,14 +13,18 @@ namespace Combat.AI
         readonly Func<AttackData[]> chain;
         readonly bool aimLanding;
         readonly float landShort, minLeap, maxLeap;
+        readonly Action<EnemyBrain, AttackData> onActive;
         AttackData[] current;
-        int index;
+        int index, firedId = -1;
 
+        /// <param name="onActive">called once per attack as it fires (spawn a bomb, open a crack, ...)</param>
         public AttackChain(string name, Func<AttackData[]> chain, bool aimLanding = false,
-                           float landShort = 0f, float minLeap = 2f, float maxLeap = 11f) : base(name)
+                           float landShort = 0f, float minLeap = 2f, float maxLeap = 11f,
+                           Action<EnemyBrain, AttackData> onActive = null) : base(name)
         {
             this.chain = chain; this.aimLanding = aimLanding;
             this.landShort = landShort; this.minLeap = minLeap; this.maxLeap = maxLeap;
+            this.onActive = onActive;
         }
 
         public override string Info => current == null ? null :
@@ -43,14 +47,21 @@ namespace Combat.AI
             phaseText = atk.CurrentPhase.ToString();
             if (atk.CurrentPhase == MeleeAttacker.Phase.Windup)
             {
-                b.Face(b.ToPlayer, b.trackSpeed, dt);   // track during windup only
+                if (atk.PhaseTime < atk.Current.windup * atk.Current.trackUntil)
+                    b.Face(b.ToPlayer, b.trackSpeed, dt);   // track during (most of) the windup only
                 // a leap keeps re-aiming its landing until the jump starts
-                if (aimLanding && atk.SetLunge(Mathf.Clamp(b.Dist - landShort, minLeap, maxLeap)))
+                if (aimLanding && atk.SetLunge(Mathf.Clamp(b.Dist - landShort * b.transform.lossyScale.x, minLeap, maxLeap)))
                     atk.TargetPoint = b.transform.position + b.transform.forward * atk.LungeDistance;
             }
             // step in with the swing, but stop short of walking through the player (a leap may land on them)
             if (!aimLanding) lunge = Mathf.Min(lunge, Mathf.Max(0f, b.Dist - b.lungeStopDistance));
             b.Move(b.transform.forward * lunge, dt);
+            // fired (Active, or Recovery if a long frame skipped the active phase)
+            if (onActive != null && atk.Busy && atk.CurrentPhase >= MeleeAttacker.Phase.Active && atk.AttackId != firedId)
+            {
+                firedId = atk.AttackId;
+                onActive(b, atk.Current);
+            }
 
             if (atk.CanCancel && atk.Busy && index < current.Length - 1 && current[index + 1] != null)
             {
@@ -176,5 +187,27 @@ namespace Combat.AI
         }
 
         static float EaseOut(float x) => 1f - (1f - x) * (1f - x);
+    }
+
+    /// <summary>Turn on the spot to face the player (fast), done when within tolerance degrees.</summary>
+    public sealed class TurnToFace : Act<EnemyBrain>
+    {
+        readonly float degPerSec, tolerance, timeout;
+        float t;
+
+        public TurnToFace(string name, float degPerSec, float tolerance = 12f, float timeout = 1.5f) : base(name)
+        {
+            this.degPerSec = degPerSec; this.tolerance = tolerance; this.timeout = timeout;
+        }
+
+        protected override void Enter(EnemyBrain b) => t = 0f;
+
+        protected override Status Update(EnemyBrain b, float dt)
+        {
+            t += dt;
+            b.Face(b.ToPlayer, degPerSec, dt);
+            b.Move(Vector3.zero, dt);
+            return b.AngleToPlayer <= tolerance || t >= timeout ? Status.Success : Status.Running;
+        }
     }
 }

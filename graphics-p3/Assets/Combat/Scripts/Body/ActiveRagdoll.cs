@@ -14,6 +14,8 @@
 //   hits              ω += J (r̂ × d)                          the struck part and, weaker, its parents
 // integrated with semi-implicit Euler in sub-steps of 1/240 s. Muscles tense up during attacks
 // (the sword arm stays accurate) and the skill, and go slack when hurt.
+// Fatigue: the less stamina the player has left, the looser the whole body gets (weaker, slower
+// muscles that swing and lag more), and it firms up again as stamina comes back.
 // Gravity is left out on purpose: the animation already shows the pose the muscles hold.
 using UnityEngine;
 
@@ -35,6 +37,12 @@ namespace Combat
         public float animationLag = 0.85f;
         public float maxAngle = 50f;
 
+        [Header("Fatigue")]
+        [Tooltip("0 = rested, 1 = out of stamina. Follows the player's stamina (the Mirror copies it).")]
+        [Range(0f, 1f)] public float fatigue;
+        [Tooltip("How much fatigue loosens the body (0 = not at all)")]
+        [Range(0f, 1.5f)] public float fatigueEffect = 1f;
+
         [Header("Hits")]
         public float hitStrength = 7f;               // rad/s per unit of impact
         [Range(0f, 1f)] public float chainFalloff = 0.55f;
@@ -55,6 +63,7 @@ namespace Combat
         Health health;
         MeleeAttacker attacker;
         PlayerController player;
+        BodyAnimator bodyAnim;
         readonly Vector3[] theta = new Vector3[BodyRig.Count];
         readonly Vector3[] omega = new Vector3[BodyRig.Count];
         readonly Quaternion[] prevTarget = new Quaternion[BodyRig.Count];
@@ -73,18 +82,19 @@ namespace Combat
             health = GetComponent<Health>();
             attacker = GetComponent<MeleeAttacker>();
             player = GetComponent<PlayerController>();
+            bodyAnim = GetComponent<BodyAnimator>();
             rig.filter = this;
             health.Hit += OnHit;
             health.Revived += Clear;
         }
 
+        /// <summary>How tired the body is, 0..1, after fatigueEffect (the legs weaken by it too).</summary>
+        public float Tired => Mathf.Clamp01(fatigueEffect * Mathf.Pow(Mathf.Clamp01(fatigue), 1.3f));
+
         void Update()
         {
-            if (player && CombatInput.RagdollTogglePressed)
-            {
-                simulate = !simulate;
-                Clear();
-            }
+            if (player && Time.deltaTime > 0f)   // eased, so a roll's stamina cost doesn't snap the body loose
+                fatigue = Mathf.Lerp(fatigue, 1f - Mathf.Clamp01(player.Stamina / player.maxStamina), 1f - Mathf.Exp(-5f * Time.deltaTime));
         }
 
         public void FilterPose(BodyRig r, Quaternion[] target, float dt)
@@ -93,8 +103,12 @@ namespace Combat
             dt = Mathf.Min(dt, 1f / 30f);
             if (!primed) Prime(target);
 
-            float stiff = baseStiffness * Mathf.Lerp(3f, 0.5f, floppiness);
-            float maxRad = maxAngle * Mathf.Deg2Rad;
+            float tired = Tired;
+            float flop = Mathf.Lerp(floppiness, 1f, 0.85f * tired);
+            float stiff = baseStiffness * Mathf.Lerp(3f, 0.5f, flop) * Mathf.Lerp(1f, 0.6f, tired);
+            float swing = inertia * (1f + 1.5f * tired), lag = animationLag * (1f + 0.6f * tired);
+            float damp = damping * (1f - 0.35f * tired);
+            float maxRad = maxAngle * (1f + 0.5f * tired) * Mathf.Deg2Rad;
             int steps = Mathf.Clamp(Mathf.CeilToInt(dt / SubStep), 1, 8);
             float h = dt / steps;
             float scale = rig.Scale;
@@ -125,12 +139,12 @@ namespace Combat
                 // a pendulum: the joint's acceleration swings the part's centre of mass the other way
                 Vector3 lever = bone.rotation * (Com[i] * scale);
                 Vector3 inertial = lever.sqrMagnitude > 1e-6f
-                    ? bone.InverseTransformDirection(Vector3.Cross(lever, -accel[i]) / lever.sqrMagnitude) * inertia
+                    ? bone.InverseTransformDirection(Vector3.Cross(lever, -accel[i]) / lever.sqrMagnitude) * swing
                     : Vector3.zero;
 
                 float kp = stiff * Strength[i] * Tension(i);
-                float kd = 2f * damping * Mathf.Sqrt(kp);
-                Vector3 drive = inertial - animAccel * animationLag;
+                float kd = 2f * damp * Mathf.Sqrt(kp);
+                Vector3 drive = inertial - animAccel * lag;
                 for (int s = 0; s < steps; s++)
                 {
                     omega[i] += (-kp * theta[i] - kd * omega[i] + drive) * h;
@@ -159,6 +173,8 @@ namespace Combat
                     case PlayerController.State.Hurt: return 0.5f;
                 }
             }
+            else if (bodyAnim && bodyAnim.rollProgress >= 0f) return 1.6f;   // an enemy rolling (the Mirror)
+            else if (bodyAnim && bodyAnim.staggerWeight > 0.05f) return 0.5f; // an enemy staggered: slack, like hurt
             if (attacker && attacker.Busy && attacker.CurrentPhase != MeleeAttacker.Phase.Recovery)
                 return swordSide ? 3f : 1.2f;
             return 1f;

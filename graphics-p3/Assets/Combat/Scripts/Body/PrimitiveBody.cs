@@ -144,7 +144,7 @@ namespace Combat
             => Part(name, PrimitiveType.Capsule, joint, new Vector3(0, -length / 2f, 0),
                     new Vector3(radius * 2f, length / 2f, radius * 2f), m);
 
-        internal static Transform Joint(string name, Transform parent, Vector3 localPos, int layer)
+        public static Transform Joint(string name, Transform parent, Vector3 localPos, int layer)
         {
             var go = new GameObject(name) { layer = layer };
             go.transform.SetParent(parent, false);
@@ -152,7 +152,7 @@ namespace Combat
             return go.transform;
         }
 
-        internal static Transform Part(string name, PrimitiveType type, Transform parent, Vector3 localPos, Vector3 localScale, Material m, Quaternion? rot = null)
+        public static Transform Part(string name, PrimitiveType type, Transform parent, Vector3 localPos, Vector3 localScale, Material m, Quaternion? rot = null)
         {
             var go = GameObject.CreatePrimitive(type);
             go.name = name;

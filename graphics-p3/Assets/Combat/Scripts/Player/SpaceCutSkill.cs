@@ -11,13 +11,24 @@
 //
 // The cut is the vertical plane through the player containing its facing: on screen that plane
 // meets the sky along its vanishing line, which is where the seam is drawn.
+//
+// The Mirror Self has one too (the same component, started for free by its brain): it uses the
+// player's own presentation, and it can take the player's cut in (ISpaceCutAbsorber) and send it back.
+// Only the skill that started last drives the shared camera / screen / colour volume.
 using System.Collections.Generic;
 using UnityEngine;
 using UnityEngine.Rendering;
 
 namespace Combat
 {
-    [RequireComponent(typeof(PlayerController), typeof(MeleeAttacker))]
+    /// <summary>A body that takes a Space Cut in instead of being cut (the Mirror Self).</summary>
+    public interface ISpaceCutAbsorber
+    {
+        /// <returns>true if it took the cut (no damage)</returns>
+        bool AbsorbSpaceCut(SpaceCutSkill cut, Vector3 point);
+    }
+
+    [RequireComponent(typeof(MeleeAttacker))]
     public class SpaceCutSkill : MonoBehaviour
     {
         [Header("Focus gauge (filled by landing hits)")]
@@ -35,6 +46,8 @@ namespace Combat
         public float frontSpeed = 110f;      // m/s the cut travels after the freeze
         public float freezeTime = 0.6f;      // real seconds
         public float slabHalfWidth = 0.35f;  // how close to the plane a body part must be
+        [Tooltip("How far the camera goes into its low cinematic angle while charging (1 = all the way)")]
+        [Range(0f, 1f)] public float cinematicAmount = 1f;
 
         [Header("Links")]
         public ThirdPersonCamera cam;
@@ -48,12 +61,17 @@ namespace Combat
         public bool Busy => stage != Stage.None;
         /// <summary>The player may move again (the cut may still be travelling).</summary>
         public bool PlayerFree => stage == Stage.None || (stage == Stage.Release && !attacker.Busy);
+        /// <summary>Charging or swinging (before time stops).</summary>
+        public bool Charging => stage == Stage.Charge || stage == Stage.Swing;
 
         enum Stage { None, Charge, Swing, Freeze, Release }
 
         Stage stage;
         MeleeAttacker attacker;
         Health self;
+        bool enemyOwned;
+        static SpaceCutSkill presenter;   // the one driving the shared camera / screen / volume
+        bool Presenting => presenter == this;
         float stageReal, releaseTime, volumeWant, cineWant, shiftVel;
         Vector3 origin, fwd, normal;
         readonly HashSet<Health> hit = new();
@@ -64,6 +82,7 @@ namespace Combat
         {
             attacker = GetComponent<MeleeAttacker>();
             self = GetComponent<Health>();
+            enemyOwned = GetComponent<IEnemySide>() != null;
             Focus = startFocus;
             attacker.Landed += (h, info) =>
             {
@@ -71,15 +90,17 @@ namespace Combat
             };
         }
 
-        public bool TryStart()
+        /// <param name="free">ignore (and keep) the Focus gauge (the Mirror's cut)</param>
+        public bool TryStart(bool free = false)
         {
-            if (Busy || !Ready || attack == null) return false;
-            Focus = 0f;
+            if (Busy || (!free && !Ready) || attack == null) return false;
+            if (!free) Focus = 0f;
             stage = Stage.Charge;
             hit.Clear();
             attacker.Begin(attack);
+            presenter = this;
             volumeWant = 0.55f;
-            cineWant = 1f;
+            cineWant = cinematicAmount;
             if (CombatFx.I) CombatFx.I.Play(ProceduralSfx.Charge, 0.8f, 1f);
             return true;
         }
@@ -110,7 +131,7 @@ namespace Combat
                 case Stage.Freeze:
                     stageReal += rdt;
                     float u = Mathf.Clamp01(stageReal / freezeTime);
-                    if (screen)
+                    if (screen && Presenting)
                     {
                         screen.flash = Mathf.MoveTowards(screen.flash, 0f, rdt * 5f);
                         screen.shift = Mathf.SmoothStep(0f, 0.016f, u);           // the halves start to slide
@@ -120,11 +141,17 @@ namespace Combat
                     break;
 
                 case Stage.Release:
-                    DamageAlongFront((Time.time - releaseTime) * frontSpeed);
-                    if (Time.time - releaseTime > range / frontSpeed + 0.2f && !attacker.Busy) stage = Stage.None;
+                {
+                    // the cut is live only while its front travels; done once the cut's own swing is over
+                    // (the owner may already be swinging something else: the Mirror never stops attacking)
+                    float since = Time.time - releaseTime, travel = range / frontSpeed;
+                    if (since <= travel + 0.1f) DamageAlongFront(since * frontSpeed);
+                    if (since > travel + 0.2f && (!attacker.Busy || attacker.Current != attack)) stage = Stage.None;
                     break;
+                }
             }
 
+            if (!Presenting) return;
             if (skillVolume) skillVolume.weight = Mathf.MoveTowards(skillVolume.weight, volumeWant, rdt * 2.2f);
             if (cam) cam.cinematic = Mathf.MoveTowards(cam.cinematic, cineWant, rdt * (cineWant > 0f ? 2.5f : 1.2f));
             if (screen && stage != Stage.Freeze)
@@ -149,7 +176,7 @@ namespace Combat
 
             HitStop.Freeze(freezeTime + 0.05f);
             volumeWant = 1f;
-            if (screen)
+            if (screen && Presenting)
             {
                 screen.SetLineFromPlane(fwd, fwd + Vector3.up);   // two directions in the cut plane
                 screen.glow = 1.4f;
@@ -165,6 +192,10 @@ namespace Combat
                 CombatFx.I.Flash(b, 2.5f, Light);
             }
         }
+
+        /// <summary>Where the cut starts and which way it runs (valid once time has stopped).</summary>
+        public Vector3 CutOrigin => origin;
+        public Vector3 CutDirection => fwd;
 
         void Release()
         {
@@ -195,6 +226,7 @@ namespace Combat
             {
                 var hp = body.Health;
                 if (!hp || hp == self || hp.IsDead || hit.Contains(hp)) continue;
+                if (enemyOwned && body.EnemySide) continue;   // the Mirror's cut spares its own reflections
                 float along = Vector3.Dot(body.BoundCenter - origin, fwd);
                 if (along < -1f || along > reach) continue;
                 for (int i = 0; i < body.capsules.Length; i++)
@@ -212,9 +244,11 @@ namespace Combat
                         direction = push, bone = body.capsules[i].bone, partName = body.capsules[i].label,
                     };
                     hit.Add(hp);
+                    var mirror = body.GetComponent<ISpaceCutAbsorber>();
+                    if (mirror != null && mirror.AbsorbSpaceCut(this, point)) break;   // taken in, not cut
                     if (hp.TryHit(info))
                     {
-                        HitLog.Add(point, false, $"SPACE CUT hit {hp.name} ({info.partName}) -{damage:0}");
+                        HitLog.Add(point, false, $"공간 베기 → {UiText.NameOf(hp)}   -{damage:0}");
                         if (CombatFx.I)
                         {
                             CombatFx.I.Sparks(point, push, 60, Light, 9f);

@@ -24,8 +24,14 @@ namespace Combat
     public class PhysicalLegs : MonoBehaviour
     {
         public bool simulate = true;
-        [Tooltip("Leg muscles: 0 = barely holding up, 1 = strong and firm")]
+        [Tooltip("Leg muscles when rested (0 = barely holding up, 1 = firm); tiredness (low stamina) weakens them, see Strength")]
         [Range(0.05f, 1f)] public float legStrength = 0.6f;
+        [Tooltip("Share of the strength left when out of stamina")]
+        [Range(0.1f, 1f)] public float tiredStrength = 0.35f;
+        ActiveRagdoll muscles;
+
+        /// <summary>Leg strength now: the rested strength, less as the body tires (stamina runs low).</summary>
+        public float Strength => legStrength * Mathf.Lerp(1f, tiredStrength, muscles ? muscles.Tired : 0f);
 
         [Header("Stepping")]
         public Vector2 stepTime = new(0.26f, 0.17f);      // walk, run (seconds per step)
@@ -44,6 +50,8 @@ namespace Combat
         BodyAnimator anim;
         Health health;
         PlayerController player;
+        /// <summary>For a driver that is not the player: false while in the air (the legs let go).</summary>
+        public System.Func<bool> grounded;
 
         class Foot
         {
@@ -60,6 +68,8 @@ namespace Combat
         bool primed;
 
         public float Weight => weight;
+        /// <summary>The root was moved somewhere else at once: plant the feet again where they are.</summary>
+        public void Snap() => primed = false;
         public int Steps { get; private set; }
         /// <summary>Largest gap this frame between a planted foot's target and where the IK leg actually
         /// put the ankle (m): 0 = the feet really stand where they were planted.</summary>
@@ -72,6 +82,7 @@ namespace Combat
             anim = GetComponent<BodyAnimator>();
             health = GetComponent<Health>();
             player = GetComponent<PlayerController>();
+            muscles = GetComponent<ActiveRagdoll>();
             left = new Foot { thigh = Bone.ThighL, shin = Bone.ShinL, side = -1f };
             right = new Foot { thigh = Bone.ThighR, shin = Bone.ShinR, side = 1f };
             rig.AfterApply += AfterPose;
@@ -82,21 +93,15 @@ namespace Combat
             if (rig) rig.AfterApply -= AfterPose;
         }
 
-        void Update()
-        {
-            if (!player) return;
-            if (CombatInput.RagdollTogglePressed) simulate = !simulate;
-            if (CombatInput.LegStrengthDelta != 0) legStrength = Mathf.Clamp(legStrength + 0.1f * CombatInput.LegStrengthDelta, 0.05f, 1f);
-        }
-
         void AfterPose(float dt)
         {
             if (dt <= 0f) return;
+            float legStrength = Strength;   // weaker when tired
             dt = Mathf.Min(dt, 1f / 20f);   // a long frame (hitch) must not throw the springs
             bool rolling = anim && anim.rollProgress >= 0f;
             bool want = simulate && !(health && health.IsDead) && !rolling;
             weight = Mathf.MoveTowards(weight, want ? 1f : 0f, dt * (want ? 5f : 12f));
-            if (player && !player.IsGrounded) weight = 0f;
+            if ((player && !player.IsGrounded) || (grounded != null && !grounded())) weight = 0f;
             if (weight <= 0f)
             {
                 primed = false;
@@ -240,10 +245,10 @@ namespace Combat
             f.planted = f.current = new Vector3(f.to.x, Ground(f.to), f.to.z);
             f.landedAt = Time.time;
             Steps++;
-            pelvisVel.y -= landingDip * (0.3f + 0.25f * speed) * (1.3f - legStrength);   // the leg takes the weight
+            pelvisVel.y -= landingDip * (0.3f + 0.25f * speed) * (1.3f - Strength);   // the leg takes the weight
             if (player && CombatFx.I)
             {
-                CombatFx.I.Play(ProceduralSfx.Step, Mathf.Lerp(0.12f, 0.35f, run), Random.Range(0.9f, 1.1f));
+                CombatFx.I.Play(ProceduralSfx.RandomStep, Mathf.Lerp(0.05f, 0.12f, run), Random.Range(0.94f, 1.06f));   // soft and quiet: heard all the time
                 if (run > 0.5f) CombatFx.I.Dust(f.planted, 1, 0.35f);
             }
         }

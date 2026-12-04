@@ -52,9 +52,14 @@ namespace Combat
         /// <summary>Add camera shake (0..1; it adds up and decays on its own).</summary>
         public void Shake(float amount) => trauma = Mathf.Clamp01(trauma + amount);
 
-        void Start()
+        void Start() => Snap();
+
+        /// <summary>Jump straight behind the target (after a teleport), no smoothing.</summary>
+        public void Snap()
         {
             if (!target) return;
+            recentering = false;
+            pitch = 12f;
             yaw = target.eulerAngles.y;
             pivot = target.position + Vector3.up * pivotHeight;
             dist = distance;

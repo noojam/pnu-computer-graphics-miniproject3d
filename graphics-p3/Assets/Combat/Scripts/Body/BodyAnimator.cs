@@ -30,6 +30,8 @@ namespace Combat
         [HideInInspector] public float staggerWeight;
         /// <summary>Gait phase from the physical legs (arms swing with the real steps); NaN = own cycle.</summary>
         [System.NonSerialized] public float externalPhase = float.NaN;
+        /// <summary>For a driver that is not the player (the Mirror copying a jump): true while in the air.</summary>
+        public System.Func<bool> airborne;
 
         BodyRig rig;
         MeleeAttacker attacker;
@@ -56,6 +58,15 @@ namespace Combat
             lastPos = transform.position;
             for (int i = 0; i < BodyRig.Count; i++) last[i] = Quaternion.identity;
         }
+
+        /// <summary>The root was moved somewhere else at once (a teleport): don't read it as a run.</summary>
+        public void Snap()
+        {
+            lastPos = transform.position;
+            speed = move = runBlend = 0f;
+        }
+
+        void OnEnable() => lastPos = transform.position;
 
         void LateUpdate()
         {
@@ -84,11 +95,13 @@ namespace Combat
             bool attacking = attacker && attacker.Busy;
             if (player)
                 airBlend = Mathf.MoveTowards(airBlend, player.IsGrounded ? 0f : 1f, dt * 12f);
+            else if (airborne != null)
+                airBlend = Mathf.MoveTowards(airBlend, airborne() ? 1f : 0f, dt * 12f);
             if (ClipsActive) { DriveClips(dt, attacking); return; }
 
             Locomotion(out Vector3 hips);
             if (attacking) Attack(ref hips);
-            if (player && airBlend > 0f) AirbornePose(attacking);
+            if (airBlend > 0f) AirbornePose(attacking);
             if (staggerWeight > 0f) Stagger(staggerWeight, ref hips);
 
             Quaternion pivotRot = Quaternion.identity;
@@ -184,6 +197,9 @@ namespace Combat
             }
             // spread legs shorten the stance: lower the hips so the feet stay on the ground
             hips.y -= 0.84f * (1f - Mathf.Cos(key.stride * Mathf.Deg2Rad));
+            // a leap: the body flies along a sine arc over the active phase (hips space is scaled with the body)
+            if (a.leapHeight > 0f && attacker.CurrentPhase == MeleeAttacker.Phase.Active)
+                hips.y += a.leapHeight * Mathf.Sin(Mathf.PI * u) / Mathf.Max(0.01f, rig.pivot.lossyScale.y);
         }
 
         /// <summary>Joint rotations (relative to rest) for an attack key pose.</summary>

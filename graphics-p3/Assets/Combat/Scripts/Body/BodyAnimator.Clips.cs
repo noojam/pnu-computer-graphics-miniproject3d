@@ -51,15 +51,6 @@ namespace Combat
             clipAnimator.cullingMode = AnimatorCullingMode.AlwaysAnimate;
         }
 
-        void Update()
-        {
-            if (player && clipAnimator && CombatInput.AnimModeTogglePressed)
-            {
-                useClips = !useClips;
-                clipSeenAttack = seenAttack = -1;
-            }
-        }
-
         void DriveClips(float dt, bool attacking)
         {
             var A = clipAnimator;

@@ -1,19 +1,18 @@
 // Player actions: walk, run (stamina), dodge roll (stamina, invulnerability frames),
-// jump, airborne overhead slash, light and heavy melee attacks, hit-stun, and death.
+// jump, light (LMB) and heavy (RMB) melee attacks, hit-stun, and death.
 // Directions are relative to the camera. While locked on, the player keeps facing the target and
 // strafes, except when running or rolling (then it faces where it goes, like the genre does).
 //
 //   Move ──roll──> Roll ──end──> Move
 //   Move ──attack─> Attack ──(after cancelAfter in recovery) attack──> next combo hit
 //                          └─(after cancelAfter) roll──> Roll,  end of recovery ──> Move
-//   Move ──jump──> Airborne ──attack──> JumpAttack ──landing + recovery──> Move
 //   Airborne ──landing──> Move
 //   Hit ──> Hurt (knocked back, can't act) ──> Move or Airborne
 //   any  ──HP 0──> Dead ──reviveDelay──> Move
 //
-// Presses are buffered (roll 0.25 s, attack 0.5 s) so a press slightly before an action can start
+// Presses are buffered (roll and jump 0.25 s, attack 0.5 s) so a press slightly before an action can start
 // still comes out; when several are waiting, the latest press wins.
-// LMB: released before heavyHoldTime = light attack; still held at heavyHoldTime = heavy attack.
+// LMB = light attack, RMB = heavy attack (no attacks in the air).
 using UnityEngine;
 
 namespace Combat
@@ -36,10 +35,16 @@ namespace Combat
         public float lockTurnSpeed = 540f;    // deg/s when facing the lock-on target
         public float gravity = 20f;
 
+        /// <summary>Below this height the player has fallen off the world and dies (enemies are put back).</summary>
+        public const float FallDeathY = -10f;
+        /// <summary>The last death was a fall (the HUD says so).</summary>
+        public bool FellOff { get; private set; }
+
         [Header("Jump")]
         [Min(0.1f)] public float jumpHeight = 1.2f;
         [Min(0f)] public float airAcceleration = 12f;
         [Min(0f)] public float jumpAttackFallSpeed = 7.5f;
+        [Min(0f)] public float jumpBuffer = 0.25f;   // seconds a jump press is remembered (pressed while hurt / landing)
         public AttackData jumpAttack = AttackLibrary.PlayerJumpAttack();
 
         [Header("Roll")]
@@ -54,7 +59,6 @@ namespace Combat
         public AttackData[] combo = System.Array.Empty<AttackData>();        // light attacks (LMB tap)
         public AttackData[] heavyCombo = System.Array.Empty<AttackData>();   // heavy attacks (LMB hold / RMB)
         public float attackBuffer = 0.5f;
-        public float heavyHoldTime = 0.28f;   // LMB held this long (real time) = heavy
         public float attackTurnSpeed = 360f;  // steering during the windup
 
         [Header("Hit reaction")]
@@ -83,21 +87,21 @@ namespace Combat
         public Vector3 Velocity => velocity;
         public Health Health => health;
         public MeleeAttacker Attacker => attacker;
+        /// <summary>Set by a scene script (walking through a fog gate): replaces the move input, and
+        /// jump / roll / attack / skill input is ignored while it is set.</summary>
+        public Vector3? ScriptedMove { get; set; }
 
         CharacterController cc;
         Health health;
         MeleeAttacker attacker;
         Vector3 velocity;            // horizontal
         float verticalSpeed;
-        bool jumpAttackUsed;
         float sinceStaminaUse = 99f;
         bool exhausted;
-        float rollPressedAt = -99f, attackPressedAt = -99f, heavyPressedAt = -99f, skillPressedAt = -99f;
+        float rollPressedAt = -99f, attackPressedAt = -99f, heavyPressedAt = -99f, skillPressedAt = -99f, jumpPressedAt = -99f;
         SpaceCutSkill skill;
         float rollT, deadFor;
         Vector3 rollDir;
-        bool lmbHeld;
-        float lmbDownAt;
         float hurtT, hurtFor, hurtPush;
         Vector3 hurtDir;
 
@@ -118,20 +122,26 @@ namespace Combat
             float dt = Time.deltaTime;
             if (dt <= 0f) return;
 
-            if (CurrentState == State.Move && IsGrounded && CombatInput.JumpPressed) StartJump();
-            bool attackPressed = CombatInput.AttackPressed;
-            if (CurrentState != State.Airborne && CurrentState != State.JumpAttack && IsGrounded)
+            if (CurrentState != State.Dead && transform.position.y < FallDeathY)
+            {
+                FellOff = true;
+                health.Kill();
+            }
+
+            bool scripted = ScriptedMove.HasValue;
+            if (!scripted && CombatInput.JumpPressed) jumpPressedAt = Time.time;
+            if (!scripted && CurrentState == State.Move && IsGrounded && JumpWaiting) StartJump();
+            bool attackPressed = !scripted && CombatInput.AttackPressed;
+            if (!scripted && CurrentState != State.Airborne && CurrentState != State.JumpAttack && IsGrounded)
                 ReadAttackButtons(attackPressed);
-            else
-                lmbHeld = false;
-            if (CombatInput.SkillPressed) skillPressedAt = Time.time;
-            if (CombatInput.RollPressed) rollPressedAt = Time.time;
-            Vector3 wish = WishDirection();
+            if (!scripted && CombatInput.SkillPressed) skillPressedAt = Time.time;
+            if (!scripted && CombatInput.RollPressed) rollPressedAt = Time.time;
+            Vector3 wish = scripted ? ScriptedMove.Value : WishDirection();
 
             switch (CurrentState)
             {
                 case State.Move: UpdateMove(wish, dt); break;
-                case State.Airborne: UpdateAirborne(wish, attackPressed, dt); break;
+                case State.Airborne: UpdateAirborne(wish, dt); break;
                 case State.JumpAttack: UpdateJumpAttack(wish, dt); break;
                 case State.Roll: UpdateRoll(dt); break;
                 case State.Attack: UpdateAttack(wish, dt); break;
@@ -144,21 +154,12 @@ namespace Combat
             if (anim) anim.rollProgress = CurrentState == State.Roll ? rollT : -1f;
         }
 
-        // LMB tap -> light (on release), LMB hold -> heavy (as soon as the hold time passes), RMB -> heavy.
-        // The hold is timed in real time so a hit-stop freeze doesn't stretch it.
+        // LMB -> light attack, RMB -> heavy attack
         void ReadAttackButtons(bool attackPressed)
         {
-            if (attackPressed) { lmbHeld = true; lmbDownAt = Time.unscaledTime; }
-            if (lmbHeld)
-            {
-                if (!CombatInput.AttackHeld) { lmbHeld = false; attackPressedAt = Time.time; }
-                else if (Time.unscaledTime - lmbDownAt >= heavyHoldTime) { lmbHeld = false; heavyPressedAt = Time.time; }
-            }
+            if (attackPressed) attackPressedAt = Time.time;
             if (CombatInput.HeavyPressed) heavyPressedAt = Time.time;
         }
-
-        /// <summary>0..1 while LMB is held towards a heavy attack (for the HUD).</summary>
-        public float HeavyCharge => lmbHeld ? Mathf.Clamp01((Time.unscaledTime - lmbDownAt) / heavyHoldTime) : 0f;
 
         // input -> world direction on the ground, relative to the camera yaw
         Vector3 WishDirection()
@@ -196,7 +197,7 @@ namespace Combat
 
             bool moving = wish.sqrMagnitude > 0.01f;
             if (exhausted && Stamina >= runResumeStamina) exhausted = false;
-            IsRunning = moving && CombatInput.RunHeld && !exhausted && Stamina > 0f;
+            IsRunning = moving && CombatInput.RunHeld && !ScriptedMove.HasValue && !exhausted && Stamina > 0f;
 
             Vector3 wanted = wish * (IsRunning ? runSpeed : walkSpeed);
             velocity = Vector3.MoveTowards(velocity, wanted, acceleration * dt);
@@ -208,36 +209,26 @@ namespace Combat
             if (!IsGrounded)
             {
                 IsRunning = false;
-                jumpAttackUsed = false;
                 CurrentState = State.Airborne;
             }
         }
 
         // ------------------------------------------------------------------ Jump
+        // a jump press is still waiting, and no roll / attack was pressed after it (the latest press wins)
+        bool JumpWaiting => Time.time - jumpPressedAt <= jumpBuffer &&
+                            jumpPressedAt >= Mathf.Max(rollPressedAt, Mathf.Max(attackPressedAt, heavyPressedAt));
+
         void StartJump()
         {
+            jumpPressedAt = -99f;
             verticalSpeed = Mathf.Sqrt(2f * gravity * jumpHeight);
             IsRunning = false;
-            jumpAttackUsed = false;
             attackPressedAt = heavyPressedAt = -99f;
             CurrentState = State.Airborne;
         }
 
-        void UpdateAirborne(Vector3 wish, bool attackPressed, float dt)
+        void UpdateAirborne(Vector3 wish, float dt)
         {
-            if (attackPressed && !jumpAttackUsed && jumpAttack != null && Stamina >= jumpAttack.staminaCost)
-            {
-                jumpAttackUsed = true;
-                ComboIndex = -1;
-                if (Locked) SnapFacing(lockOn.Current.Position - transform.position);
-                else if (wish.sqrMagnitude > 0.01f) SnapFacing(wish);
-                Spend(jumpAttack.staminaCost);
-                attacker.Begin(jumpAttack);
-                CurrentState = State.JumpAttack;
-                UpdateJumpAttack(wish, dt);
-                return;
-            }
-
             // Carry takeoff momentum, with steering in the air.
             if (wish.sqrMagnitude > 0.01f)
                 velocity = Vector3.MoveTowards(velocity, wish * Mathf.Max(walkSpeed, velocity.magnitude), airAcceleration * dt);
@@ -397,18 +388,32 @@ namespace Combat
             ComboIndex = -1;
             velocity = Vector3.zero;
             verticalSpeed = 0f;
-            jumpAttackUsed = false;
             deadFor = 0f;
+            if (transform.position.y >= FallDeathY) FellOff = false;
             if (lockOn) lockOn.Release();
         }
 
         void UpdateDead(float dt)
         {
-            Translate(Vector3.zero, dt);
+            if (!FellOff) Translate(Vector3.zero, dt);   // a fall stops where it died (the camera stays above)
             if ((deadFor += dt) < reviveDelay) return;
+            FellOff = false;
             health.Revive();
             Stamina = maxStamina;
             CurrentState = State.Move;
+        }
+
+        /// <summary>Put the player somewhere else at once (respawn point, boss room entrance).</summary>
+        public void Teleport(Vector3 position, Quaternion rotation)
+        {
+            bool was = cc.enabled;
+            cc.enabled = false;
+            transform.SetPositionAndRotation(position, rotation);
+            cc.enabled = was;
+            velocity = Vector3.zero;
+            verticalSpeed = 0f;
+            if (lockOn) lockOn.Release();
+            if (cam) cam.Snap();
         }
 
         // ------------------------------------------------------------------ helpers

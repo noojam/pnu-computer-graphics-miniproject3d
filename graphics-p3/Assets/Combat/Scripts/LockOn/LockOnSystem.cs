@@ -3,7 +3,8 @@
 // Acquire  - among targets within range, inside a cone around the camera's view direction and in
 //            line of sight, take the lowest score = angle off the view (weighted) + distance.
 //            Nothing to lock: swing the camera behind the player instead.
-// Keep     - drop the lock when the target is gone, too far, or out of sight for a while.
+// Keep     - drop the lock when the target is too far or out of sight for a while; when it is gone
+//            (destroyed, killed) the lock moves straight on to the next target, if there is one.
 // Switch   - signed horizontal angle of every target seen from the camera; take the nearest one
 //            on the flicked side of the current target.
 using UnityEngine;
@@ -44,10 +45,16 @@ namespace Combat
                 if (IsLocked) Release();
                 else if (!Acquire() && cam) cam.Recenter(transform.eulerAngles.y);
             }
-            if (!IsLocked) return;
+            if (!IsLocked)
+            {
+                // the target was destroyed (Unity's null): on to the next one
+                if (!ReferenceEquals(Current, null)) { Release(); Acquire(true); }
+                return;
+            }
 
             // still valid?
-            if (!Current || !Current.CanBeTargeted || FlatDistance(Current) > keepRange) { Release(); return; }
+            if (!Current || !Current.CanBeTargeted) { Release(); Acquire(true); return; }   // e.g. a popped eye: on to the next
+            if (FlatDistance(Current) > keepRange) { Release(); return; }
             if (Visible(Current)) blockedFor = 0f;
             else if ((blockedFor += dt) > loseSightTime) { Release(); return; }
 
@@ -62,7 +69,8 @@ namespace Combat
             }
         }
 
-        public bool Acquire()
+        /// <param name="anyDirection">also behind the camera (moving on from a target that is gone)</param>
+        public bool Acquire(bool anyDirection = false)
         {
             Vector3 view = ViewForward();
             LockOnTarget best = null;
@@ -71,7 +79,7 @@ namespace Combat
             {
                 if (!Candidate(t, acquireRange)) continue;
                 float angle = Vector3.Angle(view, Flat(t.Position - transform.position));
-                if (angle > acquireAngle) continue;
+                if (angle > acquireAngle && !anyDirection) continue;
                 float score = angle / acquireAngle + 0.5f * FlatDistance(t) / acquireRange;
                 if (score < bestScore) { bestScore = score; best = t; }
             }
@@ -101,7 +109,7 @@ namespace Combat
 
         public void Release()
         {
-            if (Current == null) return;
+            if (ReferenceEquals(Current, null)) return;
             Current = null;
             blockedFor = 0f;
             Changed?.Invoke(null);

@@ -1,6 +1,6 @@
 // Minimal HUD with IMGUI: HP and stamina bars, enemy HP bars, lock-on reticle, recent hit events,
 // controls and a debug line.
-// Text is English on purpose: WebGL builds have no system font fallback for Korean glyphs.
+// Text is Korean, drawn with the font UiText ships (WebGL has no system font fallback for Hangul).
 using UnityEngine;
 
 namespace Combat
@@ -14,13 +14,15 @@ namespace Combat
 
         Texture2D ring;
         SpaceCutSkill skill;
-        GUIStyle label, center, small;
+        GUIStyle label, center, small, died;
+        float deadAt = -1f;
 
         void Awake() => ring = MakeRing(64, 22f, 29f, 5f);
 
         void OnGUI()
         {
             if (!player) return;
+            UiText.Apply();
             float k = Mathf.Max(1f, Screen.height / 1080f);
             label ??= new GUIStyle(GUI.skin.label) { richText = true };
             center ??= new GUIStyle(GUI.skin.label) { alignment = TextAnchor.MiddleCenter, richText = true };
@@ -39,7 +41,7 @@ namespace Combat
                 foreach (var body in Hurtboxes.All)
                 {
                     var h = body.Health;
-                    if (!h || h == hp || h.IsDead || body.GetComponent<Combat.AI.EnemyBrain>()) continue;   // the enemy gets the boss bar
+                    if (!h || h == hp || h.IsDead || body.GetComponent<Combat.AI.EnemyBrain>() || body.GetComponent<MirrorClone>()) continue;   // the enemy gets the boss bar
                     Vector3 sp = cam.WorldToScreenPoint(body.transform.position + Vector3.up * body.topHeight);
                     if (sp.z <= 0f || sp.z > 30f) continue;
                     float w = 90f * k;
@@ -67,12 +69,10 @@ namespace Combat
                 float pulse = skill.Ready ? 0.75f + 0.25f * Mathf.Sin(Time.unscaledTime * 6f) : 1f;
                 Bar(new Rect(24 * k, 64 * k, 220 * k, 8 * k), f, new Color(0.35f, 0.7f, 1f) * pulse, k);
                 if (skill.Ready)
-                    GUI.Label(new Rect(254 * k, 56 * k, 400 * k, 24 * k), "<b><color=#8fd8ff>F  SPACE CUT</color></b>", label);
+                    GUI.Label(new Rect(254 * k, 56 * k, 400 * k, 24 * k), "<b><color=#8fd8ff>F  공간 베기</color></b>", label);
             }
 
             // heavy charge: a small bar under the gauges while LMB is held
-            if (player.HeavyCharge > 0f)
-                Bar(new Rect(24 * k, 80 * k, 120 * k, 6 * k), player.HeavyCharge, new Color(1f, 0.8f, 0.3f), k);
 
             // recent hit events, newest at the top, fading
             float y = 24f * k;
@@ -91,32 +91,48 @@ namespace Combat
             }
 
             // controls + state
-            string target = lockOn && lockOn.IsLocked ? lockOn.Current.name : "-";
+            string target = lockOn && lockOn.IsLocked ? UiText.NameOf(lockOn.Current) : "-";
             string state = $"{player.CurrentState}";
             if (player.Attacker.Busy && (player.CurrentState == PlayerController.State.Attack ||
                                         player.CurrentState == PlayerController.State.JumpAttack))
                 state += $" {player.Attacker.Current.name} [{player.Attacker.CurrentPhase}]";
-            if (player.IsRunning) state += " (run)";
-            if (player.IsInvulnerable) state += " <color=#5ee3ff>i-frame</color>";
-            float speed = new Vector2(player.Velocity.x, player.Velocity.z).magnitude;
-            string dbg = HitDebugView.Show ? "on" : "off";
-            var muscles = player.GetComponent<ActiveRagdoll>();
-            string floppy = muscles && muscles.simulate ? "on" : "off";
-            var legs = player.GetComponent<PhysicalLegs>();
-            string legInfo = legs ? $"   [ ] legs {legs.legStrength * 100f:0}%" : "";
-            var bodyAnim = player.GetComponent<BodyAnimator>();
-            if (bodyAnim && bodyAnim.clipAnimator) legInfo += $"   V anim ({(bodyAnim.ClipsActive ? ".anim clips" : "code")})";
+            if (player.IsRunning) state += " (달리기)";
+            if (player.IsInvulnerable) state += " <color=#5ee3ff>무적</color>";
+            string dbg = UiText.OnOff(HitDebugView.Show);
             GUI.Label(new Rect(24 * k, Screen.height - 70 * k, 1800 * k, 60 * k),
-                "WASD move   Shift run   Ctrl roll   Space jump   LMB light / air slash   Hold LMB or RMB heavy\n" +
-                $"F space cut   Q / wheel click lock-on   flick: switch   H debug ({dbg})   G physics body ({floppy}){legInfo}   Esc free cursor\n" +
-                $"state {state}   speed {speed:0.0} m/s   lock {target}", label);
+                "WASD 이동   Shift 달리기   Space 구르기   C 점프   좌클릭 약공격   우클릭 강공격\n" +
+                $"F 공간 베기   휠 클릭 락온   마우스 휙: 대상 전환   E 안개 관문 입장   H 디버그 ({dbg})   Esc 커서 해제\n" +
+                $"상태 {state}   락온 {target}", label);
 
             EnemyOverlay(k);
 
             if (player.CurrentState == PlayerController.State.Dead)
-                GUI.Label(new Rect(0, Screen.height * 0.4f, Screen.width, 40 * k), "<color=#ff6a5a>YOU DIED</color>", center);
-            else if (Cursor.lockState != CursorLockMode.Locked)
-                GUI.Label(new Rect(0, Screen.height * 0.5f - 20 * k, Screen.width, 40 * k), "Click to play", center);
+            {
+                if (deadAt < 0f) deadAt = Time.time;
+                YouDied(Time.time - deadAt, k);
+            }
+            else
+            {
+                deadAt = -1f;
+                if (Cursor.lockState != CursorLockMode.Locked)
+                    GUI.Label(new Rect(0, Screen.height * 0.5f - 20 * k, Screen.width, 40 * k), "클릭해서 시작", center);
+            }
+        }
+
+        // any death (a blow or a fall): a dark band across the screen and a big red YOU DIED fading in
+        void YouDied(float t, float k)
+        {
+            float a = Mathf.Clamp01((t - 0.3f) / 1.2f);
+            if (a <= 0f) return;
+            float h = 190f * k, y = Screen.height * 0.5f - h / 2f;
+            Fill(new Rect(0, y, Screen.width, h), new Color(0f, 0f, 0f, 0.7f * a));
+            died ??= new GUIStyle(GUI.skin.label) { alignment = TextAnchor.MiddleCenter, fontStyle = FontStyle.Bold };
+            died.fontSize = Mathf.RoundToInt(110 * k);
+            GUI.color = new Color(0.72f, 0.08f, 0.06f, a);
+            float grow = 1f + 0.06f * Mathf.Clamp01(t / 3f);   // creeps larger, slowly
+            float w = Screen.width * grow;
+            GUI.Label(new Rect((Screen.width - w) / 2f, y, w, h), "YOU DIED", died);
+            GUI.color = Color.white;
         }
 
         // boss bar for the enemy that is fighting, and (debug) FSM state + behaviour tree path overhead
@@ -138,6 +154,19 @@ namespace Combat
                     var r = new Rect((Screen.width - w) / 2f, Screen.height - (120 + 52 * bars++) * k, w, 12 * k);   // stacked when both fight
                     GUI.Label(new Rect(r.x, r.y - 26 * k, w, 24 * k), e.displayName, label);
                     Bar(r, e.Health.Hp / e.Health.maxHp, new Color(0.75f, 0.15f, 0.12f), k);
+                    float age = Time.time - e.CalloutTime;   // the pattern it just started, fading out
+                    if (age < 2.4f && !string.IsNullOrEmpty(e.Callout))
+                    {
+                        calloutStyle ??= new GUIStyle(label) { fontStyle = FontStyle.BoldAndItalic, alignment = TextAnchor.UpperRight };
+                        calloutStyle.fontSize = Mathf.RoundToInt(20 * k);
+                        float a = Mathf.Clamp01((2.4f - age) / 0.6f) * Mathf.Clamp01(age / 0.12f);
+                        var cr = new Rect(r.x, r.y - 28 * k, w, 26 * k);
+                        GUI.color = new Color(0f, 0f, 0f, 0.75f * a);
+                        GUI.Label(new Rect(cr.x + 2, cr.y + 2, cr.width, cr.height), e.Callout, calloutStyle);
+                        GUI.color = new Color(1f, 0.82f, 0.35f, a);
+                        GUI.Label(cr, e.Callout, calloutStyle);
+                        GUI.color = Color.white;
+                    }
                 }
 
                 if (!HitDebugView.Show || !cam) continue;
@@ -160,7 +189,7 @@ namespace Combat
             }
         }
 
-        GUIStyle tagStyle;
+        GUIStyle tagStyle, calloutStyle;
         GUIStyle LabelStyle => tagStyle ??= new GUIStyle(GUI.skin.label)
         {
             alignment = TextAnchor.LowerCenter, richText = true, fontSize = Mathf.RoundToInt(14 * Mathf.Max(1f, Screen.height / 1080f)),
